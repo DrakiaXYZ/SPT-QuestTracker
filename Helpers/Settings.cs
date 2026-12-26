@@ -1,6 +1,7 @@
-﻿using BepInEx.Configuration;
+using BepInEx.Configuration;
 using System.Collections.Generic;
 using UnityEngine;
+using KeyboardShortcut = BepInEx.Unity.IL2CPP.Configuration.KeyboardShortcut;
 
 namespace DrakiaXYZ.QuestTracker.Helpers
 {
@@ -31,7 +32,6 @@ namespace DrakiaXYZ.QuestTracker.Helpers
         public static ConfigEntry<int> MainFontSize;
         public static ConfigEntry<int> SubFontSize;
         public static ConfigEntry<EAlignment> Alignment;
-        public static ConfigEntry<bool> CoolKidsClub;
 
         public static List<ConfigEntryBase> ConfigEntries = new List<ConfigEntryBase>();
 
@@ -193,15 +193,6 @@ namespace DrakiaXYZ.QuestTracker.Helpers
                     "Whether to align the tracker to the right or left",
                     null,
                     new ConfigurationManagerAttributes { })));
-
-            ConfigEntries.Add(CoolKidsClub = Config.Bind(
-                DisplaySectionTitle,
-                "Cool Kids Mode",
-                false,
-                new ConfigDescription(
-                    "Join the cool kids club",
-                    null,
-                    new ConfigurationManagerAttributes { IsAdvanced = true })));
 
             RecalcOrder();
         }

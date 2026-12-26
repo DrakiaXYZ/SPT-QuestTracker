@@ -362,3 +362,11 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# Unity
+[Aa]ssetBundles/
+[Ll]ibrary/
+[Tt]emp/
+[Uu]ser[Ss]ettings/
+!Unity/**/*.meta
+!Unity/**/[Pp]ackages/*.json

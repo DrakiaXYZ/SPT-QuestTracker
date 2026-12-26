@@ -1,9 +1,12 @@
-﻿using BepInEx.Logging;
 using DrakiaXYZ.QuestTracker.Helpers;
 using EFT.Quests;
+using EFT.UI;
+using Il2CppInterop.Runtime.Attributes;
+using SPTushonka.Reflection.Il2Cpp;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -15,6 +18,13 @@ namespace DrakiaXYZ.QuestTracker.Components
         public static GameObject QuestEntryPrefab;
         public static GameObject QuestObjectivesPrefab;
 
+        // The regular font of the game's own UI
+        private const string FontName = "Jovanny Lemonad - Bender Normal SDF";
+
+        private TMP_FontAsset _font;
+        private string _doneText;
+        private string _failedText;
+
         private GameObject _panel;
         private Image _background;
         private LayoutElement _layoutElement;
@@ -22,8 +32,6 @@ namespace DrakiaXYZ.QuestTracker.Components
 
         private List<GameObject> _questEntryObjects = new List<GameObject>();
         private List<GameObject> _questObjectiveObjects = new List<GameObject>();
-
-        protected ManualLogSource Logger;
 
         public bool Visible
         {
@@ -34,19 +42,28 @@ namespace DrakiaXYZ.QuestTracker.Components
             set
             {
                 _panel.SetActive(value);
+
+                // Text that was added while the panel was hidden has no size until now
+                if (value)
+                {
+                    SetWidth(Settings.MaxWidth.Value);
+                }
             }
         }
 
-        public QuestTrackerPanelComponent()
+        public QuestTrackerPanelComponent(IntPtr pointer) : base(pointer)
         {
-            Logger = BepInEx.Logging.Logger.CreateLogSource(GetType().Name);
         }
 
         public void Awake()
         {
 #if DEBUG
-            Logger.LogInfo("QuestTrackerPanelComponent Awake");
+            QuestTrackerPlugin.LogSource.LogInfo("QuestTrackerPanelComponent Awake");
 #endif
+
+            _font = FindFont();
+            _doneText = GetMark('✓', "Done", "#00ff00ff");
+            _failedText = GetMark('✗', "Failed", "#ff0000ff");
 
             // Create the Panel prefab, clear its children and add it to the parent object
             _panel = Instantiate(QuestTrackerPanelPrefab);
@@ -63,7 +80,8 @@ namespace DrakiaXYZ.QuestTracker.Components
             SetWidth(Settings.MaxWidth.Value);
         }
 
-        public void SetQuests(Dictionary<string, Tuple<Quest, TrackedQuestData>> trackedQuests, List<Quest> mapQuests)
+        [HideFromIl2Cpp]
+        public void SetQuests(Dictionary<string, Quest> trackedQuests, List<Quest> mapQuests)
         {
             // Make sure we have enough QuestEntry objects
             int totalEntries = trackedQuests.Count;
@@ -81,22 +99,22 @@ namespace DrakiaXYZ.QuestTracker.Components
                 CreateObjectivePrefabs(trackedQuests, mapQuests);
             }
 
-            // Setup the main tracked quests
+            // Setup the quests
             int questIndex = 0;
             int objectiveIndex = 0;
             int siblingIndex = 0;
-            foreach (var quest in trackedQuests.Values.ToList().OrderBy(quest => quest.Item1.Template.Name))
+            foreach (var quests in GetQuestGroups(trackedQuests, mapQuests))
             {
-                SetupQuest(quest.Item1, quest.Item2, ref questIndex, ref objectiveIndex, ref siblingIndex);
-            }
+                questIndex = SetupQuestObject(quests, questIndex, ref siblingIndex);
 
-            if (Settings.IncludeMapQuests.Value)
-            {
-                foreach (var quest in mapQuests.OrderBy(quest => quest.Template.Name))
+                if (Settings.ShowObjectives.Value)
                 {
-                    if (quest.Template != null && trackedQuests.ContainsKey(quest.Id)) continue;
-
-                    SetupQuest(quest, null, ref questIndex, ref objectiveIndex, ref siblingIndex);
+                    foreach (var quest in quests)
+                    {
+                        // Quests that aren't tracked are only here for the current map, so show all of their objectives
+                        var selectedConditions = trackedQuests.ContainsKey(quest.Id) ? QuestsTracker.GetObjectives(quest.Id) : null;
+                        objectiveIndex = SetupQuestObjectiveObjects(quest, selectedConditions, objectiveIndex, ref siblingIndex);
+                    }
                 }
             }
 
@@ -116,22 +134,43 @@ namespace DrakiaXYZ.QuestTracker.Components
             SetWidth(Settings.MaxWidth.Value);
         }
 
-        public void SetupQuest(Quest quest, TrackedQuestData trackedQuestData, ref int questIndex, ref int objectiveIndex, ref int siblingIndex)
+        /// <summary>
+        /// The quests to show, tracked quests first. Story chapters are made up of many small quests, so those are
+        /// grouped by chapter. Any other quest is in a group of its own
+        /// </summary>
+        [HideFromIl2Cpp]
+        private List<List<Quest>> GetQuestGroups(Dictionary<string, Quest> trackedQuests, List<Quest> mapQuests)
         {
-            // Skip quests that are ready to hand in if we're hiding completed quests
-            if (Settings.HideCompletedQuests.Value && quest.QuestStatus == EQuestStatus.AvailableForFinish)
+            IEnumerable<Quest> quests = trackedQuests.Values.OrderBy(quest => quest.Name);
+            if (Settings.IncludeMapQuests.Value)
             {
-                return;
+                quests = quests.Concat(mapQuests.Where(quest => !trackedQuests.ContainsKey(quest.Id)).OrderBy(quest => quest.Name));
             }
 
-            questIndex = SetupQuestObject(quest, questIndex, ref siblingIndex);
-
-            if (Settings.ShowObjectives.Value)
-            {
-                objectiveIndex = SetupQuestObjectiveObjects(quest, trackedQuestData, objectiveIndex, ref siblingIndex);
-            }
+            // GroupBy keeps the order that the groups were first seen in
+            return quests.Where(ShouldShowQuest).GroupBy(GetGroupId).Select(group => group.ToList()).ToList();
         }
 
+        [HideFromIl2Cpp]
+        private static string GetGroupId(Quest quest)
+        {
+            return quest.TryCast<MainQuest>()?.Chapter?.Id ?? quest.Id;
+        }
+
+        [HideFromIl2Cpp]
+        private static bool ShouldShowQuest(Quest quest)
+        {
+            // Filter out any quest that isn't currently started/done/failed
+            if (!QuestsTracker.IsTrackable(quest))
+            {
+                return false;
+            }
+
+            // Skip quests that are ready to hand in if we're hiding completed quests
+            return !Settings.HideCompletedQuests.Value || quest.QuestStatus != EQuestStatus.AvailableForFinish;
+        }
+
+        [HideFromIl2Cpp]
         public void SetWidth(int maxWidth)
         {
             // Force a rebuild of the layout so we get an accurate width
@@ -147,11 +186,12 @@ namespace DrakiaXYZ.QuestTracker.Components
             }    
         }
 
+        [HideFromIl2Cpp]
         public void SetMainFontSize(int fontSize)
         {
             foreach (var entry in _questEntryObjects)
             {
-                foreach (var item in entry.GetComponentsInChildren<Text>())
+                foreach (var item in entry.GetComponentsInChildren<TextMeshProUGUI>(true))
                 {
                     item.fontSize = fontSize;
                 }
@@ -160,11 +200,12 @@ namespace DrakiaXYZ.QuestTracker.Components
             SetWidth(Settings.MaxWidth.Value);
         }
 
+        [HideFromIl2Cpp]
         public void SetSubFontSize(int fontSize)
         {
             foreach (var entry in _questObjectiveObjects)
             {
-                foreach (var item in entry.GetComponentsInChildren<Text>())
+                foreach (var item in entry.GetComponentsInChildren<TextMeshProUGUI>(true))
                 {
                     item.fontSize = fontSize;
                 }
@@ -173,39 +214,50 @@ namespace DrakiaXYZ.QuestTracker.Components
             SetWidth(Settings.MaxWidth.Value);
         }
 
-        public void SetFont(bool coolKidsClub)
+        /// <summary>
+        /// Use the same font asset as the game's UI, so we also get its fallback fonts for other languages
+        /// </summary>
+        [HideFromIl2Cpp]
+        private static TMP_FontAsset FindFont()
         {
-            Font font = GetActiveFont(coolKidsClub);
-
-            foreach (var item in _panel.GetComponentsInChildren<Text>())
+            TMP_FontAsset fallback = null;
+            foreach (var label in MonoBehaviourSingleton<CommonUI>.Instance.GetComponentsInChildren<TMP_Text>(true))
             {
-                item.font = font;
+                TMP_FontAsset font = label.font;
+                if (font == null) continue;
+
+                string fontName = font.name;
+                if (fontName == FontName)
+                {
+                    return font;
+                }
+
+                if (fallback == null && fontName.Contains("Bender"))
+                {
+                    fallback = font;
+                }
             }
 
-            SetWidth(Settings.MaxWidth.Value);
-        }
-
-        public Font GetActiveFont(bool coolKidsClub)
-        {
-            Font font;
-            if (coolKidsClub || this.coolKidsClub())
+            if (fallback == null)
             {
-                font = Font.CreateDynamicFontFromOSFont("Comic Sans MS", Settings.MainFontSize.Value);
-            }
-            else
-            {
-                font = Resources.GetBuiltinResource<Font>("Arial.ttf");
+                fallback = TMP_Settings.defaultFontAsset;
             }
 
-            return font;
+            QuestTrackerPlugin.LogSource.LogWarning($"Font {FontName} not found, using {(fallback != null ? fallback.name : "none")}");
+            return fallback;
         }
 
-        // Shhhhhhhhhhhhhhh
-        private bool coolKidsClub()
+        /// <summary>
+        /// Bender doesn't have these symbols, so use text if none of its fallback fonts do either
+        /// </summary>
+        [HideFromIl2Cpp]
+        private string GetMark(char symbol, string text, string color)
         {
-            return (DateTime.Now.Month == 4 && DateTime.Now.Day == 1);
+            bool hasSymbol = _font != null && _font.HasCharacter(symbol, true, true);
+            return $"<color={color}>{(hasSymbol ? symbol.ToString() : text)}</color>";
         }
 
+        [HideFromIl2Cpp]
         public void SetTransparency(float transparency)
         {
             Color newColor = _background.color;
@@ -213,6 +265,7 @@ namespace DrakiaXYZ.QuestTracker.Components
             _background.color = newColor;
         }
 
+        [HideFromIl2Cpp]
         public void SetAlignment(Settings.EAlignment alignment)
         {
             if (alignment == Settings.EAlignment.Left)
@@ -227,46 +280,45 @@ namespace DrakiaXYZ.QuestTracker.Components
             }
         }
 
-        private int SetupQuestObject(Quest quest, int questIndex, ref int siblingIndex)
+        [HideFromIl2Cpp]
+        private int SetupQuestObject(List<Quest> quests, int questIndex, ref int siblingIndex)
         {
-            // Filter out any quest that isn't currently started/done/failed
-            EQuestStatus status = quest.QuestStatus;
-            if (status != EQuestStatus.Started && status != EQuestStatus.AvailableForFinish && status != EQuestStatus.MarkedAsFailed)
-            {
-                return questIndex;
-            }
-
-            // Clear the StringBuilders
-            string questName = $"{quest.Template.Name}:";
+            // Story quests have no name in their template, this gives the name of their chapter instead
+            string questName = $"{quests[0].Name}:";
             string questProgress;
-            switch (status)
+            if (quests.All(quest => quest.QuestStatus == EQuestStatus.AvailableForFinish))
             {
-                case EQuestStatus.AvailableForFinish:
-                    questProgress = "<color=#00ff00ff>✓</color>";
-                    break;
-                case EQuestStatus.MarkedAsFailed:
-                    questProgress = "<color=#ff0000ff>✗</color>";
-                    break;
-                default:
-                    // No divide by zero errors here
-                    double current = quest.Progress.current;
-                    double max = quest.Progress.absolute;
-                    if (max.ApproxEquals(0f))
-                    {
-                        questProgress = "<color=#00ff00ff>✓</color>";
-                    }
-                    else
-                    {
-                        if (Settings.ProgressAsPercent.Value)
-                        {
-                            questProgress = $"{Mathf.FloorToInt((float)(current / max) * 100)}%";
-                        }
-                        else
-                        {
-                            questProgress = $"{current} / {max}";
-                        }
-                    }
-                    break;
+                questProgress = _doneText;
+            }
+            else if (quests.All(quest => quest.QuestStatus == EQuestStatus.MarkedAsFailed))
+            {
+                questProgress = _failedText;
+            }
+            else
+            {
+                double current = 0;
+                double max = 0;
+                foreach (var quest in quests)
+                {
+                    // The game returns (absolute, current)
+                    var progress = quest.Progress;
+                    max += progress.Item1;
+                    current += progress.Item2;
+                }
+
+                // No divide by zero errors here
+                if (max.ApproxEquals(0f))
+                {
+                    questProgress = _doneText;
+                }
+                else if (Settings.ProgressAsPercent.Value)
+                {
+                    questProgress = $"{Mathf.FloorToInt((float)(current / max) * 100)}%";
+                }
+                else
+                {
+                    questProgress = $"{current} / {max}";
+                }
             }
 
             SetQuestText(siblingIndex++, questIndex++, questName, questProgress);
@@ -274,7 +326,8 @@ namespace DrakiaXYZ.QuestTracker.Components
             return questIndex;
         }
 
-        private int SetupQuestObjectiveObjects(Quest quest, TrackedQuestData trackedQuestData, int objectiveIndex, ref int siblingIndex)
+        [HideFromIl2Cpp]
+        private int SetupQuestObjectiveObjects(Quest quest, HashSet<string> selectedConditions, int objectiveIndex, ref int siblingIndex)
         {
             // Filter out any quest that isn't currently started/done/failed
             EQuestStatus status = quest.QuestStatus;
@@ -285,7 +338,7 @@ namespace DrakiaXYZ.QuestTracker.Components
 
             var conditionHandlers = quest.ProgressCheckers;
 
-            foreach (var condition in quest.NecessaryConditions)
+            foreach (var condition in quest.NecessaryConditions.ToManagedList())
             {
                 bool isConditionDone = quest.IsConditionDone(condition);
 
@@ -294,7 +347,7 @@ namespace DrakiaXYZ.QuestTracker.Components
                     continue;
                 }
 
-                if (trackedQuestData != null && trackedQuestData.Conditions.Count > 0 && !trackedQuestData.Conditions.Contains(condition.id))
+                if (selectedConditions != null && !selectedConditions.Contains(condition.id))
                 {
                     continue;
                 }
@@ -304,7 +357,7 @@ namespace DrakiaXYZ.QuestTracker.Components
 
                 if (isConditionDone)
                 {
-                    progress = "<color=#00ff00ff>✓</color>";
+                    progress = _doneText;
                 }
                 else
                 {
@@ -332,6 +385,7 @@ namespace DrakiaXYZ.QuestTracker.Components
             return objectiveIndex;
         }
 
+        [HideFromIl2Cpp]
         private void SetQuestText(int siblingIndex, int questIndex, string questText, string progressText)
         {
             if (questIndex >= _questEntryObjects.Count)
@@ -343,10 +397,11 @@ namespace DrakiaXYZ.QuestTracker.Components
             questTransform.SetSiblingIndex(siblingIndex);
             questTransform.gameObject.SetActive(true);
 
-            questTransform.GetChild(0).GetComponent<Text>().text = questText;
-            questTransform.GetChild(1).GetComponent<Text>().text = progressText;
+            questTransform.GetChild(0).GetComponent<TextMeshProUGUI>().text = questText;
+            questTransform.GetChild(1).GetComponent<TextMeshProUGUI>().text = progressText;
         }
 
+        [HideFromIl2Cpp]
         private void SetObjectiveText(int siblingIndex, int objectiveIndex, string objectiveText, string progressText)
         {
             if (objectiveIndex >= _questObjectiveObjects.Count)
@@ -358,16 +413,17 @@ namespace DrakiaXYZ.QuestTracker.Components
             questTransform.SetSiblingIndex(siblingIndex);
             questTransform.gameObject.SetActive(true);
 
-            questTransform.GetChild(0).GetComponent<Text>().text = objectiveText;
-            questTransform.GetChild(1).GetComponent<Text>().text = progressText;
+            questTransform.GetChild(0).GetComponent<TextMeshProUGUI>().text = objectiveText;
+            questTransform.GetChild(1).GetComponent<TextMeshProUGUI>().text = progressText;
         }
 
-        private void CreateObjectivePrefabs(Dictionary<string, Tuple<Quest, TrackedQuestData>> trackedQuests, List<Quest> mapQuests)
+        [HideFromIl2Cpp]
+        private void CreateObjectivePrefabs(Dictionary<string, Quest> trackedQuests, List<Quest> mapQuests)
         {
             int objectiveCount = 0;
             foreach (var quest in trackedQuests.Values)
             {
-                objectiveCount += GetObjectiveCount(quest.Item1, quest.Item2);
+                objectiveCount += GetObjectiveCount(quest, QuestsTracker.GetObjectives(quest.Id));
             }
 
             if (Settings.IncludeMapQuests.Value)
@@ -383,7 +439,8 @@ namespace DrakiaXYZ.QuestTracker.Components
             CreatePrefabs(QuestObjectivesPrefab, _questObjectiveObjects, objectiveCount, Settings.SubFontSize.Value);
         }
 
-        private int GetObjectiveCount(Quest quest, TrackedQuestData trackedQuestData)
+        [HideFromIl2Cpp]
+        private int GetObjectiveCount(Quest quest, HashSet<string> selectedConditions)
         {
             // Filter out any quest that isn't currently started/done/failed
             EQuestStatus status = quest.QuestStatus;
@@ -393,7 +450,7 @@ namespace DrakiaXYZ.QuestTracker.Components
             }
 
             int objectiveCount = 0;
-            foreach (var condition in quest.NecessaryConditions)
+            foreach (var condition in quest.NecessaryConditions.ToManagedList())
             {
                 if (Settings.HideCompletedObjectives.Value && quest.IsConditionDone(condition))
                 {
@@ -401,7 +458,7 @@ namespace DrakiaXYZ.QuestTracker.Components
                 }
 
                 // If we're tracking specific conditions, and this isn't one of them, skip
-                if (trackedQuestData != null && trackedQuestData.Conditions.Count > 0 && !trackedQuestData.Conditions.Contains(condition.id))
+                if (selectedConditions != null && !selectedConditions.Contains(condition.id))
                 {
                     continue;
                 }
@@ -412,6 +469,7 @@ namespace DrakiaXYZ.QuestTracker.Components
             return objectiveCount;
         }
 
+        [HideFromIl2Cpp]
         private void CreatePrefabs(GameObject prefab, List<GameObject> objectList, int maxPrefabs, int fontSize)
         {
             while (objectList.Count < maxPrefabs)
@@ -421,21 +479,38 @@ namespace DrakiaXYZ.QuestTracker.Components
 
                 entry.transform.SetParent(_panel.transform);
 
-                foreach (var text in entry.GetComponentsInChildren<Text>())
-                {
-                    text.font = GetActiveFont(Settings.CoolKidsClub.Value);
-                    text.fontSize = fontSize;
-                }
+                // The first child is the name, which can wrap. The second is the progress, which always stays on one line
+                ReplaceText(entry.transform.GetChild(0).gameObject, fontSize, TextAlignmentOptions.Left, TextWrappingModes.Normal);
+                ReplaceText(entry.transform.GetChild(1).gameObject, fontSize, TextAlignmentOptions.Right, TextWrappingModes.NoWrap);
             }
+        }
+
+        /// <summary>
+        /// The prefabs use the legacy Text component, which can't use the game's fonts
+        /// </summary>
+        [HideFromIl2Cpp]
+        private void ReplaceText(GameObject textObject, int fontSize, TextAlignmentOptions alignment, TextWrappingModes wrappingMode)
+        {
+            // An object can only have one graphic, so the old one has to be gone before adding the new one
+            DestroyImmediate(textObject.GetComponent<Text>());
+
+            var text = textObject.AddComponent<TextMeshProUGUI>();
+            text.font = _font;
+            text.fontSize = fontSize;
+            text.alignment = alignment;
+            text.textWrappingMode = wrappingMode;
+            text.color = Color.white;
         }
 
         private void OnDestroy()
         {
 #if DEBUG
-            Logger.LogInfo("QuestTrackerPanelComponent Destroy");
+            QuestTrackerPlugin.LogSource.LogInfo("QuestTrackerPanelComponent Destroy");
 #endif
-            _panel.transform.DestroyAllChildren();
-            Destroy(_panel);
+            if (_panel != null)
+            {
+                Destroy(_panel);
+            }
         }
     }
 }

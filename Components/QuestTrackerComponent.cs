@@ -1,15 +1,15 @@
-﻿using SPT.Reflection.Utils;
 using BepInEx.Configuration;
-using BepInEx.Logging;
 using Comfort.Common;
 using DrakiaXYZ.QuestTracker.Helpers;
 using EFT;
 using EFT.Quests;
 using EFT.UI;
-using HarmonyLib;
+using Il2CppInterop.Runtime.Attributes;
+using SPTushonka.Reflection.Il2Cpp;
 using System;
 using System.Collections.Generic;
 using UnityEngine;
+using KeyboardShortcut = BepInEx.Unity.IL2CPP.Configuration.KeyboardShortcut;
 
 namespace DrakiaXYZ.QuestTracker.Components
 {
@@ -29,20 +29,33 @@ namespace DrakiaXYZ.QuestTracker.Components
         private QuestController questController;
 
         private List<Quest> mapQuests = new List<Quest>();
-        private Dictionary<string, Tuple<Quest, TrackedQuestData>> trackedQuests = new Dictionary<string, Tuple<Quest, TrackedQuestData>>();
+        private Dictionary<string, Quest> trackedQuests = new Dictionary<string, Quest>();
         private CommonUI commonUi;
 
-        protected ManualLogSource Logger;
-
-        public QuestTrackerComponent()
+        public QuestTrackerComponent(IntPtr pointer) : base(pointer)
         {
-            Logger = BepInEx.Logging.Logger.CreateLogSource(GetType().Name);
         }
 
         public void Awake()
         {
+            // Unity never sees an exception thrown here, so it wouldn't disable the component for us
+            try
+            {
+                Init();
+            }
+            catch (Exception ex)
+            {
+                QuestTrackerPlugin.LogSource.LogError(ex);
+                Destroy(this);
+                enabled = false;
+            }
+        }
+
+        [HideFromIl2Cpp]
+        private void Init()
+        {
 #if DEBUG
-            Logger.LogInfo("QuestTrackerComponent Awake");
+            QuestTrackerPlugin.LogSource.LogInfo("QuestTrackerComponent Awake");
 #endif
 
             // Setup access to game objects
@@ -71,7 +84,7 @@ namespace DrakiaXYZ.QuestTracker.Components
             }
 
             // Add the panel to the BattleUiScreen
-            panel = Singleton<CommonUI>.Instance.EftBattleUIScreen.GetOrAddComponent<QuestTrackerPanelComponent>();
+            panel = commonUi.EftBattleUIScreen.gameObject.AddComponent<QuestTrackerPanelComponent>();
             panel.Visible = Settings.VisibleAtRaidStart.Value;
             if (panel.Visible && Settings.AutoHide.Value)
             {
@@ -81,7 +94,6 @@ namespace DrakiaXYZ.QuestTracker.Components
             AttachEvents();
 
             // Add any current map quests
-            var localGameBaseType = PatchConstants.LocalGameType.BaseType;
             locationId = abstractGame.LocationObjectId;
             foreach (var quest in player.Profile.QuestsData)
             {
@@ -101,12 +113,15 @@ namespace DrakiaXYZ.QuestTracker.Components
                     Quest questInstance = questController.Quests.GetConditional(quest.Id);
                     if (questInstance == null)
                     {
-                        Logger.LogWarning($"Quest instance null {quest.Id}");
+                        QuestTrackerPlugin.LogSource.LogWarning($"Quest instance null {quest.Id}");
                         continue;
                     }
                     mapQuests.Add(questInstance);
                 }
             }
+
+            // Load the pinned quests, they're reloaded if the task list is opened during the raid
+            QuestsTracker.Init(questController);
 
             // Cache the quest data, this also sends it off to the panel
             CacheQuests();
@@ -115,6 +130,7 @@ namespace DrakiaXYZ.QuestTracker.Components
             HaveQuestsChanged();
         }
 
+        [HideFromIl2Cpp]
         private bool IsSameMap(string questLocationId, string mapLocationId)
         {
             // Exact match, obviously
@@ -142,6 +158,7 @@ namespace DrakiaXYZ.QuestTracker.Components
             return false;
         }
 
+        [HideFromIl2Cpp]
         private void SettingsChanged(object sender, EventArgs args)
         {
             SettingChangedEventArgs e = (SettingChangedEventArgs)args;
@@ -170,6 +187,7 @@ namespace DrakiaXYZ.QuestTracker.Components
             CacheQuests();
         }
 
+        [HideFromIl2Cpp]
         private void GuiSettingsChanged(object sender, EventArgs args)
         {
             SettingChangedEventArgs e = (SettingChangedEventArgs)args;
@@ -194,32 +212,24 @@ namespace DrakiaXYZ.QuestTracker.Components
                 panel.SetAlignment(Settings.Alignment.Value);
             }
 
-            if (e.ChangedSetting == Settings.CoolKidsClub)
-            {
-                panel.SetFont(Settings.CoolKidsClub.Value);
-            }
-
             if (e.ChangedSetting == Settings.MaxWidth)
             {
                 panel.SetWidth(Settings.MaxWidth.Value);
             }
         }
 
+        [HideFromIl2Cpp]
         private void CacheQuests()
         {
             trackedQuests.Clear();
 
-            foreach (var trackedQuest in QuestsTracker.GetTrackedQuests())
+            foreach (string questId in QuestsTracker.GetPinnedQuestIds())
             {
-                // Skip any quest that's not actually tracked
-                if (!trackedQuest.Value.Tracked) continue;
-
-                string questId = trackedQuest.Key;
                 Quest quest = questController.Quests.GetConditional(questId);
                 if (quest == null)
                 {
 #if DEBUG
-                    Logger.LogDebug($"Skipping {questId} because it's not in quest controller");
+                    QuestTrackerPlugin.LogSource.LogDebug($"Skipping {questId} because it's not in quest controller");
 #endif
                     continue;
                 }
@@ -229,18 +239,13 @@ namespace DrakiaXYZ.QuestTracker.Components
                     || quest.Template.LocationId.ToLower() == "any"
                     || quest.Template.LocationId.ToLower() == "marathon")
                 {
-                    trackedQuests.Add(questId, new Tuple<Quest, TrackedQuestData>(quest, trackedQuest.Value));
+                    trackedQuests.Add(questId, quest);
                 }
             }
 
             // Flag that an update check is needed
             lastUpdate = 0;
             panel.SetQuests(trackedQuests, mapQuests);
-        }
-
-        private void RebuildCache(object sender, object el)
-        {
-            CacheQuests();
         }
 
         public void Update()
@@ -283,22 +288,20 @@ namespace DrakiaXYZ.QuestTracker.Components
             }
         }
 
+        [HideFromIl2Cpp]
         private bool HaveQuestsChanged()
         {
             int questsHash = 17;
             foreach (var quest in trackedQuests.Values)
             {
-                questsHash = questsHash * 31 + quest.Item1.Id.GetHashCode();
-                questsHash = questsHash * 31 + quest.Item1.Progress.GetHashCode();
-                questsHash = questsHash * 31 + quest.Item2.GetHashCode();
+                questsHash = AddQuestHash(questsHash, quest);
             }
 
             if (Settings.IncludeMapQuests.Value)
             {
                 foreach (var quest in mapQuests)
                 {
-                    questsHash = questsHash * 31 + quest.Id.GetHashCode();
-                    questsHash = questsHash * 31 + quest.Progress.GetHashCode();
+                    questsHash = AddQuestHash(questsHash, quest);
                 }
             }
 
@@ -310,47 +313,57 @@ namespace DrakiaXYZ.QuestTracker.Components
             return false;
         }
 
+        [HideFromIl2Cpp]
+        private static int AddQuestHash(int hash, Quest quest)
+        {
+            var progress = quest.Progress;
+            return HashCode.Combine(hash, quest.Id, progress.Item1, progress.Item2);
+        }
+
         public static void Enable()
         {
             if (Singleton<AbstractGame>.Instantiated)
             {
                 var gameWorld = Singleton<GameWorld>.Instance;
-                gameWorld.GetOrAddComponent<QuestTrackerComponent>();
+                if (gameWorld.gameObject.GetComponent<QuestTrackerComponent>() == null)
+                {
+                    gameWorld.gameObject.AddComponent<QuestTrackerComponent>();
+                }
             }
         }
 
         public void OnDestroy()
         {
 #if DEBUG
-            Logger.LogInfo("QuestTrackerComponent OnDestroy");
+            QuestTrackerPlugin.LogSource.LogInfo("QuestTrackerComponent OnDestroy");
 #endif
             DetachEvents();
-            Destroy(panel);
+            if (panel != null)
+            {
+                Destroy(panel);
+            }
         }
 
+        [HideFromIl2Cpp]
         private void AttachEvents()
         {
             Settings.Config.SettingChanged += SettingsChanged;
 
-            QuestsTracker.QuestTracked += RebuildCache;
-            QuestsTracker.QuestUntracked += RebuildCache;
-            QuestsTracker.ConditionTracked += RebuildCache;
-            QuestsTracker.ConditionUntracked += RebuildCache;
+            QuestsTracker.Changed += CacheQuests;
         }
 
+        [HideFromIl2Cpp]
         private void DetachEvents()
         {
             Settings.Config.SettingChanged -= SettingsChanged;
 
-            QuestsTracker.QuestTracked -= RebuildCache;
-            QuestsTracker.QuestUntracked -= RebuildCache;
-            QuestsTracker.ConditionTracked -= RebuildCache;
-            QuestsTracker.ConditionUntracked -= RebuildCache;
+            QuestsTracker.Changed -= CacheQuests;
         }
 
         /**
          * Custom KeyPressed check that handles modifiers, but also lets you hit more than one key at a time
          */
+        [HideFromIl2Cpp]
         bool IsKeyPressed(KeyboardShortcut key)
         {
             if (!Input.GetKeyDown(key.MainKey))

@@ -1,234 +1,181 @@
-﻿using BepInEx.Logging;
-using EFT;
 using EFT.Quests;
-using Newtonsoft.Json;
+using EFT.UI;
+using SPTushonka.Reflection.Il2Cpp;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 
 namespace DrakiaXYZ.QuestTracker.Helpers
 {
-    internal class QuestsTracker
+    /// <summary>
+    /// A quest is tracked when it's pinned in the game's own task list, the game stores those pins for us.
+    /// The game can't pin individual objectives, so those are the only thing we store ourselves
+    /// </summary>
+    internal static class QuestsTracker
     {
-        public static event EventHandler<Quest> QuestTracked;
-        public static event EventHandler<Quest> QuestUntracked;
-        public static event EventHandler<Condition> ConditionTracked;
-        public static event EventHandler<Condition> ConditionUntracked;
-        
-        private static QuestsTracker _instance = new QuestsTracker();
-        private static ManualLogSource _logger;
-        private static Profile _profile = null;
+        /// <summary>
+        /// Called when a quest is pinned or unpinned, or a tracked objective changes
+        /// </summary>
+        public static event Action Changed;
 
-        private Dictionary<string, TrackedQuestData> _trackedQuests = new Dictionary<string, TrackedQuestData>();
+        private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions { WriteIndented = true };
 
-        public static void SetLogger(ManualLogSource logger)
+        private static FavoriteQuestManager _pinnedQuests;
+        private static string _profileId;
+
+        // Condition IDs by quest ID. Quests without an entry show all of their objectives
+        private static Dictionary<string, HashSet<string>> _objectives = new Dictionary<string, HashSet<string>>();
+
+        /// <summary>
+        /// Each manager reads the stored pins once, and writes all of them when toggling. So always use the most recent
+        /// manager, an older one would undo changes made since it was created
+        /// </summary>
+        public static void Init(QuestController questController, FavoriteQuestManager pinnedQuests = null)
         {
-            _logger = logger;
+            _pinnedQuests = pinnedQuests ?? new FavoriteQuestManager(questController);
+
+            string profileId = questController.Profile.Id;
+            if (_profileId != profileId)
+            {
+                _profileId = profileId;
+                LoadObjectives(questController);
+            }
         }
 
-        public static bool TrackQuest(Quest quest)
+        public static void PinsChanged(FavoriteQuestManager pinnedQuests)
         {
-            bool wasTracked = false;
-            string questId = quest.Id;
-
-            if (!_instance._trackedQuests.TryGetValue(questId, out var trackedQuestData))
-            {
-                trackedQuestData = new TrackedQuestData();
-                _instance._trackedQuests.Add(questId, trackedQuestData);
-                wasTracked = true;
-            }
-            else if (!trackedQuestData.Tracked)
-            {
-                trackedQuestData.Tracked = true;
-                wasTracked = true;
-            }
-
-            if (wasTracked)
-            {
-                QuestTracked?.Invoke(null, quest);
-            }
-
-            return wasTracked;
+            _pinnedQuests = pinnedQuests;
+            Changed?.Invoke();
         }
 
-        public static bool UntrackQuest(Quest quest)
+        public static void TogglePin(Quest quest)
         {
-            bool wasUntracked = false;
-            string questId = quest.Id;
-            if (_instance._trackedQuests.TryGetValue(questId, out var trackedQuest) && trackedQuest.Tracked)
+            _pinnedQuests.ToggleFavorite(quest.Id);
+            Changed?.Invoke();
+        }
+
+        public static List<string> GetPinnedQuestIds()
+        {
+            var questIds = new List<string>();
+            if (_pinnedQuests != null)
             {
-                trackedQuest.Tracked = false;
-                if (trackedQuest.Conditions.Count == 0)
+                foreach (string questId in _pinnedQuests._favoriteQuests)
                 {
-                    _instance._trackedQuests.Remove(questId);
+                    questIds.Add(questId);
                 }
-
-                wasUntracked = true;
             }
 
-            if (wasUntracked)
-            {
-                QuestUntracked?.Invoke(null, quest);
-            }
+            return questIds;
+        }
 
-            return wasUntracked;
+        public static bool IsTrackable(Quest quest)
+        {
+            EQuestStatus status = quest.QuestStatus;
+            return status == EQuestStatus.Started || status == EQuestStatus.AvailableForFinish || status == EQuestStatus.MarkedAsFailed;
         }
 
         public static bool IsTracked(Quest quest)
         {
-            string questId = quest.Id;
-            bool tracked = false;
-            if (_instance._trackedQuests.TryGetValue(questId, out var trackedQuestData))
-            {
-                tracked = trackedQuestData.Tracked;
-            }
-
-            // Remove the quest if it's no longer in a trackable status
-            EQuestStatus status = quest.QuestStatus;
-            if (tracked && status != EQuestStatus.Started && status != EQuestStatus.AvailableForFinish && status != EQuestStatus.MarkedAsFailed)
-            {
-                UntrackQuest(quest);
-                tracked = false;
-            }
-
-            return tracked;
-        }
-
-        public static bool TrackCondition(Quest quest, Condition condition)
-        {
-            if (_instance._trackedQuests.TryGetValue(quest.Id, out var trackedQuestData))
-            {
-                if (trackedQuestData.Conditions.Add(condition.id))
-                {
-                    ConditionTracked?.Invoke(null, condition);
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        public static bool UntrackCondition(Quest quest, Condition condition)
-        {
-            if (_instance._trackedQuests.TryGetValue(quest.Id, out var trackedQuestData))
-            {
-                if (trackedQuestData.Conditions.Remove(condition.id))
-                {
-                    ConditionUntracked?.Invoke(null, condition);
-
-                    // If we actually removed a condition, and it was the last one, untrack the quest
-                    if (trackedQuestData.Conditions.Count == 0)
-                    {
-                        UntrackQuest(quest);
-                    }
-
-                    return true;
-                }
-            }
-
-            return false;
+            return quest != null
+                && _pinnedQuests != null
+                && _pinnedQuests._favoriteQuests.Contains(quest.Id)
+                && IsTrackable(quest);
         }
 
         public static bool IsTracked(Quest quest, Condition condition)
         {
             // If we're not tracking the parent quest, we're not tracking the condition
-            if (_instance._trackedQuests.TryGetValue(quest.Id, out var trackedQuestData) && trackedQuestData.Tracked)
-            {
-                if (trackedQuestData.Conditions.Contains(condition.id))
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return IsObjectiveSelected(quest, condition) && IsTracked(quest);
         }
 
-        public static Dictionary<string, TrackedQuestData> GetTrackedQuests()
+        /// <summary>
+        /// Whether the objective is selected, even if its quest isn't currently pinned
+        /// </summary>
+        public static bool IsObjectiveSelected(Quest quest, Condition condition)
         {
-            return _instance._trackedQuests;
+            return _objectives.TryGetValue(quest.Id, out var conditions) && conditions.Contains(condition.id);
         }
 
-        public static void Save()
+        /// <summary>
+        /// The selected objectives of a quest, or null if it should show all of them
+        /// </summary>
+        public static HashSet<string> GetObjectives(string questId)
         {
-            // Make sure we have a stored profile
-            if (_profile == null)
-            {
-                throw new Exception("Unable to save, missing profile");
-            }
-
-            string questsPath = Path.Combine(QuestTrackerPlugin.ConfigFolder, $"{_profile.Id}.json");
-            string jsonString = JsonConvert.SerializeObject(_instance._trackedQuests, Formatting.Indented);
-            File.Create(questsPath).Dispose();
-            StreamWriter streamWriter = new StreamWriter(questsPath);
-            streamWriter.Write(jsonString);
-            streamWriter.Flush();
-            streamWriter.Close();
+            return _objectives.TryGetValue(questId, out var conditions) ? conditions : null;
         }
 
-        public static bool Load(QuestController questController)
+        /// <returns>True if the quest still has any selected objectives</returns>
+        public static bool ToggleObjective(Quest quest, Condition condition)
         {
-            _instance._trackedQuests = new Dictionary<string, TrackedQuestData>();
-            _profile = questController.Profile;
-
-            // No tracking file, just return
-            string questsPath = Path.Combine(QuestTrackerPlugin.ConfigFolder, $"{_profile.Id}.json");
-            if (!File.Exists(questsPath))
+            string questId = quest.Id;
+            string conditionId = condition.id;
+            if (!_objectives.TryGetValue(questId, out var conditions))
             {
-                return true;
+                conditions = new HashSet<string>();
+                _objectives.Add(questId, conditions);
             }
 
-            // If we fail to load the tracked quests, just use a blank list
+            if (!conditions.Remove(conditionId))
+            {
+                conditions.Add(conditionId);
+            }
+
+            bool anySelected = conditions.Count > 0;
+            if (!anySelected)
+            {
+                _objectives.Remove(questId);
+            }
+
+            SaveObjectives();
+            Changed?.Invoke();
+
+            return anySelected;
+        }
+
+        private static string GetObjectivesPath()
+        {
+            return Path.Combine(QuestTrackerPlugin.ConfigFolder, $"{_profileId}.objectives.json");
+        }
+
+        private static void SaveObjectives()
+        {
             try
             {
-                _instance._trackedQuests = JsonConvert.DeserializeObject<Dictionary<string, TrackedQuestData>>(File.ReadAllText(questsPath));
+                File.WriteAllText(GetObjectivesPath(), JsonSerializer.Serialize(_objectives, JsonOptions));
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex);
-                Save();
-                return false;
+                QuestTrackerPlugin.LogSource.LogError($"Error saving tracked objectives: {ex}");
             }
-
-            // Check for any quests that are no longer trackable, and remove them
-            int initialCount = _instance._trackedQuests.Count;
-            _instance._trackedQuests = _instance._trackedQuests.Where((entry) =>
-            {
-                Quest quest = questController.Quests.GetConditional(entry.Key);
-                if (quest == null)
-                {
-                    return false;
-                }
-
-                EQuestStatus status = quest.QuestStatus;
-                if (status != EQuestStatus.Started && status != EQuestStatus.AvailableForFinish && status != EQuestStatus.MarkedAsFailed)
-                {
-                    return false;
-                }
-
-                return true;
-            }).ToDictionary(i => i.Key, i => i.Value);
-
-            // If we removed elements, re-save to disk
-            int removedCount = initialCount - _instance._trackedQuests.Count;
-            if (removedCount > 0)
-            {
-                Save();
-            }
-
-            return true;
         }
-    }
 
-    internal class TrackedQuestData
-    {
-        public bool Tracked;
-        public HashSet<string> Conditions;
-
-        public TrackedQuestData()
+        private static void LoadObjectives(QuestController questController)
         {
-            Tracked = true;
-            Conditions = new HashSet<string>();
+            _objectives = new Dictionary<string, HashSet<string>>();
+
+            string objectivesPath = GetObjectivesPath();
+            if (!File.Exists(objectivesPath))
+            {
+                return;
+            }
+
+            try
+            {
+                var stored = JsonSerializer.Deserialize<Dictionary<string, HashSet<string>>>(File.ReadAllText(objectivesPath));
+
+                // Leave out any quests that are no longer trackable
+                _objectives = stored.Where(entry =>
+                {
+                    Quest quest = questController.Quests.GetConditional(entry.Key);
+                    return entry.Value?.Count > 0 && quest != null && IsTrackable(quest);
+                }).ToDictionary(entry => entry.Key, entry => entry.Value);
+            }
+            catch (Exception ex)
+            {
+                QuestTrackerPlugin.LogSource.LogError($"Error loading tracked objectives, showing all objectives: {ex}");
+            }
         }
     }
 }
